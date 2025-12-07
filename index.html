@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Topdown Canvas</title>
+  <style>
+    :root { background:#0f0f0f; color:#d0d0d0; font-family:Inter, system-ui, -apple-system, sans-serif; }
+    * { margin:0; padding:0; box-sizing:border-box; }
+    canvas { display:block; width:100vw; height:100vh; }
+    .hud {
+      position:fixed; top:10px; left:10px; padding:10px 12px;
+      background:rgba(0,0,0,0.45); color:#d8e4ff; font-size:13px;
+      border:1px solid rgba(255,255,255,0.08); border-radius:8px;
+      backdrop-filter:blur(4px);
+    }
+    .hud div { line-height:1.35; }
+    .upgrade-ui {
+      position:fixed; top:10px; right:10px; padding:12px 16px;
+      background:rgba(0,0,0,0.45); color:#d8e4ff; font-size:13px;
+      border:1px solid rgba(255,255,255,0.08); border-radius:8px;
+      backdrop-filter:blur(4px); min-width:200px;
+    }
+    .upgrade-points {
+      font-size:16px; font-weight:600; color:#7bc8ff; margin-bottom:12px;
+      text-align:center; padding-bottom:8px; border-bottom:1px solid rgba(255,255,255,0.1);
+    }
+    .upgrade-bar {
+      margin-bottom:12px; cursor:pointer; transition:all 0.2s;
+      padding:8px; border-radius:6px; border:1px solid rgba(255,255,255,0.1);
+    }
+    .upgrade-bar:hover {
+      background:rgba(255,255,255,0.05); border-color:rgba(123,200,255,0.3);
+    }
+    .upgrade-bar.disabled {
+      opacity:0.5; cursor:not-allowed;
+    }
+    .upgrade-bar.disabled:hover {
+      background:transparent; border-color:rgba(255,255,255,0.1);
+    }
+    .upgrade-label {
+      display:flex; justify-content:space-between; margin-bottom:4px;
+      font-size:12px; color:#d0d0d0;
+    }
+    .upgrade-value {
+      font-weight:600; color:#7bc8ff;
+    }
+    .upgrade-progress {
+      height:6px; background:rgba(255,255,255,0.1); border-radius:3px;
+      overflow:hidden; margin-top:4px;
+    }
+    .upgrade-progress-fill {
+      height:100%; background:#7bc8ff; transition:width 0.3s;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div class="hud">
+    <div id="fps">FPS: --</div>
+    <div id="mem">Memory: N/A</div>
+  </div>
+  <div class="upgrade-ui" id="upgradeUI">
+    <div class="upgrade-points">Upgrade Points: <span id="upgradePointsDisplay">0</span></div>
+    <div class="upgrade-bar" id="upgradeParticles" data-upgrade="particles">
+      <div class="upgrade-label">
+        <span>Particle Amount</span>
+        <span class="upgrade-value" id="particleAmountValue">80</span>
+      </div>
+      <div class="upgrade-progress">
+        <div class="upgrade-progress-fill" id="particleAmountProgress" style="width:0%"></div>
+      </div>
+    </div>
+    <div class="upgrade-bar" id="upgradeSpeed" data-upgrade="speed">
+      <div class="upgrade-label">
+        <span>Particle Speed</span>
+        <span class="upgrade-value" id="particleSpeedValue">2.0x</span>
+      </div>
+      <div class="upgrade-progress">
+        <div class="upgrade-progress-fill" id="particleSpeedProgress" style="width:0%"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const canvas = document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+      let width = 0, height = 0, dpr = window.devicePixelRatio || 1;
+
+      const tileSize = 50;
+      const player = {
+        size: 40,
+        x: 200,
+        y: 200,
+        speed: 240, // px per second
+        color: '#4a9eff',
+        angle: 0,
+        vx: 0, // velocity for impulse effects
+        vy: 0
+      };
+
+      let dead = false;
+      let gamePaused = false;
+      let devMode = false; // Dev tool to reveal fog
+      
+      // Upgrade stats
+      let particleCount = 80; // Base particle count
+      let particleSpeedMultiplier = 2.0; // Base multiplier for particle max velocity
+      let explosionForce = 400; // impulse velocity in px/s (lower weight = higher force)
+      let upgradePoints = 10; // Starting upgrade points
+      
+      const barrier = {
+        thickness: 24,
+        color: 'rgba(220,60,80,0.9)'
+      };
+
+      const capture = {
+        x: 300,
+        y: 300,
+        radius: 55,
+        progress: 0,
+        required: 3 // seconds to capture
+      };
+
+      const mouse = { x: 200, y: 200 };
+      const vision = {
+        radius: 280,
+        fov: Math.PI / 3 // 60° cone
+      };
+
+      const safeZones = []; // Array of safe zones (center + captured points)
+      const safeZoneRadius = 120;
+
+      const particles = [];
+      const particleColors = ['#7bc8ff', '#2e7dd8']; // light blue, dark blue (brighter)
+
+      function addSafeZone(x, y) {
+        safeZones.push({ x, y, radius: safeZoneRadius });
+      }
+
+      function isInSafeZone(x, y) {
+        for (const zone of safeZones) {
+          const dx = x - zone.x;
+          const dy = y - zone.y;
+          if (Math.hypot(dx, dy) < zone.radius) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function spawnParticleOutsideSafeZone() {
+        let attempts = 0;
+        let x, y;
+        do {
+          x = Math.random() * width;
+          y = Math.random() * height;
+          attempts++;
+        } while (isInSafeZone(x, y) && attempts < 50);
+        
+        return {
+          x: x,
+          y: y,
+          vx: (Math.random() - 0.5) * 120,
+          vy: (Math.random() - 0.5) * 120,
+          color: particleColors[Math.floor(Math.random() * particleColors.length)],
+          size: 4 + Math.random() * 4
+        };
+      }
+
+      function initParticles() {
+        particles.length = 0;
+        for (let i = 0; i < particleCount; i++) {
+          particles.push(spawnParticleOutsideSafeZone());
+        }
+      }
+
+      function isInLightCone(x, y) {
+        const dx = x - player.x;
+        const dy = y - player.y;
+        const dist = Math.hypot(dx, dy);
+        
+        if (dist > vision.radius) return false;
+        if (dist < 1) return true; // at player position
+        
+        const angle = Math.atan2(dy, dx);
+        let angleDiff = angle - player.angle;
+        
+        // Normalize angle difference to [-PI, PI]
+        while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+        while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+        
+        return Math.abs(angleDiff) <= vision.fov / 2;
+      }
+
+      const keys = { w:false, a:false, s:false, d:false };
+
+      function resize() {
+        dpr = window.devicePixelRatio || 1;
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.style.width = width + 'px';
+        canvas.style.height = height + 'px';
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        
+        // Initialize center safe zone if it doesn't exist
+        if (safeZones.length === 0) {
+          addSafeZone(width / 2, height / 2);
+        } else {
+          // Update center safe zone position
+          safeZones[0].x = width / 2;
+          safeZones[0].y = height / 2;
+        }
+        
+        // Reinitialize particles for new screen size
+        if (particles.length === 0) {
+          initParticles();
+        } else {
+          // Update existing particles to be within bounds and outside safe zones
+          for (let p of particles) {
+            p.x = Math.min(p.x, width);
+            p.y = Math.min(p.y, height);
+            // Push out of any safe zone if inside
+            if (isInSafeZone(p.x, p.y)) {
+              // Find closest safe zone and push out
+              let closestZone = null;
+              let minDist = Infinity;
+              for (const zone of safeZones) {
+                const dx = p.x - zone.x;
+                const dy = p.y - zone.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist < minDist) {
+                  minDist = dist;
+                  closestZone = zone;
+                }
+              }
+              if (closestZone) {
+                const dx = p.x - closestZone.x;
+                const dy = p.y - closestZone.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist > 0) {
+                  p.x = closestZone.x + (dx / dist) * closestZone.radius;
+                  p.y = closestZone.y + (dy / dist) * closestZone.radius;
+                }
+              }
+            }
+          }
+        }
+      }
+      window.addEventListener('resize', resize);
+      resize();
+      // Center player on initial spawn
+      player.x = width / 2;
+      player.y = height / 2;
+      // Initialize particles
+      initParticles();
+
+      function drawBackground() {
+        const colorA = '#1a1a1a', colorB = '#2a2a2a';
+        const cols = Math.ceil(width / tileSize);
+        const rows = Math.ceil(height / tileSize);
+        for (let y = 0; y <= rows; y++) {
+          for (let x = 0; x <= cols; x++) {
+            const isEven = (x + y) % 2 === 0;
+            ctx.fillStyle = isEven ? colorA : colorB;
+            ctx.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
+          }
+        }
+      }
+
+      function drawPlayer() {
+        ctx.save();
+        ctx.translate(player.x, player.y);
+        ctx.rotate(player.angle);
+        ctx.fillStyle = player.color;
+        const half = player.size / 2;
+        ctx.fillRect(-half, -half, player.size, player.size);
+        // small nose to show facing direction
+        ctx.fillStyle = '#cde5ff';
+        ctx.fillRect(half - 4, -6, 10, 12);
+        ctx.restore();
+      }
+
+      function drawLineOfSight() {
+        if (!devMode) return; // Only show in dev mode
+        
+        ctx.save();
+        ctx.strokeStyle = '#ff4444'; // Red color
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 4]); // Dotted line pattern
+        
+        // Draw vision cone outline
+        const startAngle = player.angle - vision.fov / 2;
+        const endAngle = player.angle + vision.fov / 2;
+        
+        // Calculate edge points
+        const leftEdgeX = player.x + Math.cos(startAngle) * vision.radius;
+        const leftEdgeY = player.y + Math.sin(startAngle) * vision.radius;
+        const rightEdgeX = player.x + Math.cos(endAngle) * vision.radius;
+        const rightEdgeY = player.y + Math.sin(endAngle) * vision.radius;
+        
+        // Draw the cone outline
+        ctx.beginPath();
+        ctx.moveTo(player.x, player.y); // Start at player
+        ctx.lineTo(leftEdgeX, leftEdgeY); // Line to left edge
+        ctx.arc(player.x, player.y, vision.radius, startAngle, endAngle); // Arc along the edge
+        ctx.lineTo(player.x, player.y); // Back to player
+        ctx.stroke();
+        
+        ctx.restore();
+      }
+
+      function drawFog() {
+        // In dev mode, don't draw fog at all
+        if (devMode) {
+          return;
+        }
+        
+        ctx.save();
+        ctx.fillStyle = '#05060a'; // fully opaque to hide all tiles outside vision
+        ctx.fillRect(0, 0, width, height);
+
+        // carve out lit areas from the darkness
+        ctx.globalCompositeOperation = 'destination-out';
+        
+        // All safe zones - fully lit circles
+        for (const zone of safeZones) {
+          ctx.beginPath();
+          ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        
+        // Player vision cone
+        ctx.beginPath();
+        ctx.moveTo(player.x, player.y);
+        ctx.arc(
+          player.x,
+          player.y,
+          vision.radius,
+          player.angle - vision.fov / 2,
+          player.angle + vision.fov / 2
+        );
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawCapture() {
+        ctx.save();
+        ctx.translate(capture.x, capture.y);
+
+        // dotted outer ring
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 10]);
+        ctx.beginPath();
+        ctx.arc(0, 0, capture.radius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // progress arc (solid)
+        const pct = Math.min(1, capture.progress / capture.required);
+        if (pct > 0) {
+          ctx.setLineDash([]);
+          ctx.strokeStyle = '#9ee3ff';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.arc(0, 0, capture.radius - 8, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pct);
+          ctx.stroke();
+        }
+
+        ctx.restore();
+      }
+
+      function drawBarrier() {
+        ctx.save();
+        ctx.strokeStyle = barrier.color;
+        ctx.lineWidth = barrier.thickness;
+        ctx.setLineDash([6, 10]);
+        
+        const offset = barrier.thickness / 2;
+        ctx.beginPath();
+        ctx.moveTo(offset, offset);
+        ctx.lineTo(width - offset, offset);
+        ctx.lineTo(width - offset, height - offset);
+        ctx.lineTo(offset, height - offset);
+        ctx.closePath();
+        ctx.stroke();
+        
+        ctx.restore();
+      }
+
+      function updateParticles(dt) {
+        for (let p of particles) {
+          // update position
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          
+          // prevent entering any safe zone
+          for (const zone of safeZones) {
+            const dx = p.x - zone.x;
+            const dy = p.y - zone.y;
+            const dist = Math.hypot(dx, dy);
+            if (dist < zone.radius + p.size) {
+              // Push particle outside safe zone
+              const pushDist = zone.radius + p.size;
+              if (dist > 0) {
+                p.x = zone.x + (dx / dist) * pushDist;
+                p.y = zone.y + (dy / dist) * pushDist;
+                // Reverse velocity component toward safe zone
+                const normalX = dx / dist;
+                const normalY = dy / dist;
+                const dot = p.vx * normalX + p.vy * normalY;
+                if (dot < 0) {
+                  p.vx -= dot * normalX * 2;
+                  p.vy -= dot * normalY * 2;
+                }
+              }
+              break; // Only handle collision with one zone at a time
+            }
+          }
+          
+          // add slight random drift
+          p.vx += (Math.random() - 0.5) * 60 * dt;
+          p.vy += (Math.random() - 0.5) * 60 * dt;
+          
+          // limit velocity (affected by speed upgrade)
+          const maxVel = 150 * particleSpeedMultiplier;
+          const vel = Math.hypot(p.vx, p.vy);
+          if (vel > maxVel) {
+            p.vx = (p.vx / vel) * maxVel;
+            p.vy = (p.vy / vel) * maxVel;
+          }
+          
+          // wrap around screen edges
+          if (p.x < 0) p.x = width;
+          if (p.x > width) p.x = 0;
+          if (p.y < 0) p.y = height;
+          if (p.y > height) p.y = 0;
+        }
+      }
+
+      function checkParticleCollisions(dt) {
+        if (dead) return;
+        
+        const playerRadius = player.size / 2;
+        
+        // Check collisions in reverse order so we can safely remove particles
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const p = particles[i];
+          
+          // Check if particle is touching player (circle-circle collision)
+          const dx = p.x - player.x;
+          const dy = p.y - player.y;
+          const dist = Math.hypot(dx, dy);
+          const minDist = playerRadius + p.size;
+          
+          if (dist < minDist && dist > 0) {
+            // Calculate direction from checkpoint to player (push away from checkpoint)
+            const checkpointDx = player.x - capture.x;
+            const checkpointDy = player.y - capture.y;
+            const checkpointDist = Math.hypot(checkpointDx, checkpointDy);
+            
+            if (checkpointDist > 0) {
+              // Normalize direction and apply explosion impulse
+              const pushDx = checkpointDx / checkpointDist;
+              const pushDy = checkpointDy / checkpointDist;
+              
+              // Apply impulse velocity
+              player.vx += pushDx * explosionForce;
+              player.vy += pushDy * explosionForce;
+            }
+            
+            // Remove particle (explode it)
+            particles.splice(i, 1);
+            
+            // Spawn a new particle to maintain count (outside safe zone)
+            particles.push(spawnParticleOutsideSafeZone());
+          }
+        }
+      }
+
+      function drawParticles() {
+        for (let p of particles) {
+          // In dev mode, show all particles; otherwise only show those in light cone
+          if (devMode || isInLightCone(p.x, p.y)) {
+            ctx.save();
+            // Draw glow
+            ctx.shadowBlur = 8;
+            ctx.shadowColor = p.color;
+            ctx.fillStyle = p.color;
+            ctx.globalAlpha = devMode ? 0.6 : 1; // Slightly transparent in dev mode
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+      }
+
+      function drawSafeZones() {
+        if (!devMode) return;
+        
+        ctx.save();
+        ctx.strokeStyle = '#ff4444'; // Red color
+        ctx.lineWidth = 3;
+        ctx.setLineDash([8, 4]);
+        for (const zone of safeZones) {
+          ctx.beginPath();
+          ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function drawDeathOverlay() {
+        if (!dead) return;
+        ctx.save();
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = '#f5d0d6';
+        ctx.font = '20px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Barrier hit - press R to respawn', width / 2, height / 2);
+        ctx.restore();
+      }
+
+      function drawParticleCount() {
+        ctx.save();
+        ctx.fillStyle = '#7bc8ff';
+        ctx.font = '28px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(particles.length.toString(), width / 2, 35);
+        ctx.restore();
+      }
+
+      const fpsEl = document.getElementById('fps');
+      const memEl = document.getElementById('mem');
+      const hudEl = document.querySelector('.hud');
+      let showHud = false;
+      hudEl.style.display = 'none';
+      let last = performance.now();
+      let fpsSmoothed = 0;
+
+      function loop(now) {
+        const dt = Math.min((now - last) / 1000, 0.25);
+        last = now;
+        const fps = 1 / dt;
+        fpsSmoothed = fpsSmoothed ? fpsSmoothed * 0.9 + fps * 0.1 : fps;
+
+        update(dt);
+
+        ctx.clearRect(0, 0, width, height);
+        drawBackground();
+        drawFog();
+        drawParticles(); // render after fog so visible in light cone
+        drawCapture(); // render above fog so always visible
+        drawSafeZones(); // render safe zones in dev mode
+        drawPlayer();
+        drawLineOfSight(); // render player's line of sight
+        drawParticleCount(); // render after fog so always visible
+        drawDeathOverlay();
+
+        fpsEl.textContent = 'FPS: ' + fpsSmoothed.toFixed(1);
+        if (performance.memory) {
+          const used = performance.memory.usedJSHeapSize / 1048576;
+          const total = performance.memory.jsHeapSizeLimit / 1048576;
+          memEl.textContent = 'Memory: ' + used.toFixed(1) + ' / ' + total.toFixed(0) + ' MB';
+        } else {
+          memEl.textContent = 'Memory: N/A';
+        }
+
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+
+      window.addEventListener('keydown', (e) => {
+        const k = e.key.toLowerCase();
+        if (k === 'w') keys.w = true;
+        if (k === 'a') keys.a = true;
+        if (k === 's') keys.s = true;
+        if (k === 'd') keys.d = true;
+      });
+      window.addEventListener('keyup', (e) => {
+        const k = e.key.toLowerCase();
+        if (k === 'w') keys.w = false;
+        if (k === 'a') keys.a = false;
+        if (k === 's') keys.s = false;
+        if (k === 'd') keys.d = false;
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        mouse.x = e.clientX;
+        mouse.y = e.clientY;
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (dead && e.key.toLowerCase() === 'r') {
+          respawn();
+        }
+        if (e.key === '.') {
+          showHud = !showHud;
+          hudEl.style.display = showHud ? 'block' : 'none';
+        }
+        if (e.key === ',') {
+          devMode = !devMode; // Toggle dev mode to reveal fog
+        }
+      });
+
+      // Upgrade UI event listeners
+      document.getElementById('upgradeParticles').addEventListener('click', () => {
+        if (upgradePoints >= 1) {
+          applyUpgrade('particles');
+        }
+      });
+      document.getElementById('upgradeSpeed').addEventListener('click', () => {
+        if (upgradePoints >= 1) {
+          applyUpgrade('speed');
+        }
+      });
+      
+      // Initialize upgrade UI
+      updateUpgradeUI();
+
+      function respawn() {
+        player.x = width / 2;
+        player.y = height / 2;
+        player.vx = 0;
+        player.vy = 0;
+        dead = false;
+      }
+
+      function killPlayer() {
+        dead = true;
+      }
+
+      function update(dt) {
+        if (dead || gamePaused) return;
+
+        // Apply velocity from explosions
+        player.x += player.vx * dt;
+        player.y += player.vy * dt;
+        
+        // Remove all explosion force if player is in a safe zone
+        if (isInSafeZone(player.x, player.y)) {
+          player.vx = 0;
+          player.vy = 0;
+        }
+        
+        // Apply friction to velocity (decay)
+        const friction = 0.92; // per second
+        player.vx *= Math.pow(friction, dt);
+        player.vy *= Math.pow(friction, dt);
+        
+        // Stop very small velocities
+        if (Math.abs(player.vx) < 1) player.vx = 0;
+        if (Math.abs(player.vy) < 1) player.vy = 0;
+
+        let dx = 0, dy = 0;
+        if (keys.w) dy -= 1;
+        if (keys.s) dy += 1;
+        if (keys.a) dx -= 1;
+        if (keys.d) dx += 1;
+
+        if (dx !== 0 || dy !== 0) {
+          const len = Math.hypot(dx, dy);
+          dx /= len;
+          dy /= len;
+          player.x += dx * player.speed * dt;
+          player.y += dy * player.speed * dt;
+        }
+
+        // barrier kill check
+        const half = player.size / 2;
+        const minX = barrier.thickness + half;
+        const maxX = width - barrier.thickness - half;
+        const minY = barrier.thickness + half;
+        const maxY = height - barrier.thickness - half;
+        if (player.x < minX || player.x > maxX || player.y < minY || player.y > maxY) {
+          killPlayer();
+        }
+
+        updateCapture(dt);
+        updateParticles(dt);
+        checkParticleCollisions(dt);
+
+        // face the cursor
+        player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+      }
+
+      function updateUpgradeUI() {
+        document.getElementById('upgradePointsDisplay').textContent = upgradePoints;
+        document.getElementById('particleAmountValue').textContent = particleCount;
+        document.getElementById('particleSpeedValue').textContent = particleSpeedMultiplier.toFixed(1) + 'x';
+        
+        // Update progress bars (simple visual, can be customized)
+        const particleProgress = Math.min(100, (particleCount / 200) * 100);
+        const speedProgress = Math.min(100, ((particleSpeedMultiplier - 2.0) / 3.0) * 100);
+        document.getElementById('particleAmountProgress').style.width = particleProgress + '%';
+        document.getElementById('particleSpeedProgress').style.width = speedProgress + '%';
+        
+        // Enable/disable upgrade bars based on points
+        const particlesBar = document.getElementById('upgradeParticles');
+        const speedBar = document.getElementById('upgradeSpeed');
+        particlesBar.classList.toggle('disabled', upgradePoints < 1);
+        speedBar.classList.toggle('disabled', upgradePoints < 1);
+      }
+
+      function applyUpgrade(type) {
+        if (upgradePoints < 1) return;
+        
+        upgradePoints--;
+        switch(type) {
+          case 'particles':
+            particleCount += 200; // 10x upgrade (was 20)
+            // Add new particles
+            for (let i = 0; i < 200; i++) {
+              particles.push(spawnParticleOutsideSafeZone());
+            }
+            break;
+          case 'speed':
+            particleSpeedMultiplier += 3.0; // 10x upgrade (was 0.3)
+            break;
+        }
+        updateUpgradeUI();
+      }
+
+      function updateCapture(dt) {
+        const dist = Math.hypot(player.x - capture.x, player.y - capture.y);
+        if (dist <= capture.radius) {
+          capture.progress += dt;
+          if (capture.progress >= capture.required) {
+            // Convert captured point to safe zone
+            addSafeZone(capture.x, capture.y);
+            // Award upgrade point
+            upgradePoints++;
+            updateUpgradeUI();
+            // Spawn new capture point
+            spawnCapture();
+          }
+        } else {
+          capture.progress = 0;
+        }
+      }
+
+      function spawnCapture() {
+        capture.progress = 0;
+        const margin = barrier.thickness + capture.radius + 20;
+        let attempts = 0;
+        do {
+          capture.x = margin + Math.random() * (width - margin * 2);
+          capture.y = margin + Math.random() * (height - margin * 2);
+          attempts++;
+        } while (isInSafeZone(capture.x, capture.y) && attempts < 50);
+      }
+
+      // initial capture placement
+      spawnCapture();
+    })();
+  </script>
+</body>
+</html>
